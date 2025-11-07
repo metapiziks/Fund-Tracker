@@ -1,0 +1,650 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Simple BTC Trade Tracker (HTML Version)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    </head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        // --- NOTE: Recharts imports are removed for this simple setup. ---
+        
+        const { useState, useEffect, useMemo, useCallback } = React;
+
+        // --- FEE CONSTANTS ---
+        const ENTRY_FEE_RATE = 0.001; // 0.1% fee on entry/buy
+        const EXIT_FEE_RATE = 0.001;  // 0.1% fee on exit/sell
+
+        // Utility function to format currency
+        const formatCurrency = (amount, includeSign = true, showDecimals = true) => {
+          if (typeof amount !== 'number' || isNaN(amount)) return includeSign ? formatCurrency(0) : '0.00';
+          return new Intl.NumberFormat('en-US', {
+            style: 'currency',
+            currency: 'USD',
+            signDisplay: includeSign ? 'auto' : 'never',
+            minimumFractionDigits: showDecimals ? 2 : 0,
+            maximumFractionDigits: showDecimals ? 2 : 0,
+          }).format(amount);
+        };
+
+        // --- Custom Hook for Local Storage Persistence ---
+        const useLocalStorageState = (key, defaultValue) => {
+            const [state, setState] = useState(() => {
+                try {
+                    const storedValue = localStorage.getItem(key);
+                    if (storedValue) {
+                        return JSON.parse(storedValue);
+                    }
+                    return defaultValue;
+                } catch (error) {
+                    console.error(`Error reading key "${key}" from Local Storage:`, error);
+                    return defaultValue;
+                }
+            });
+
+            useEffect(() => {
+                try {
+                    localStorage.setItem(key, JSON.stringify(state));
+                } catch (error) {
+                    console.error(`Error writing key "${key}" to Local Storage:`, error);
+                }
+            }, [key, state]);
+
+            return [state, setState];
+        };
+        // ----------------------------------------------------
+
+        // Initialize a standard array of 10 empty trade objects for the calculator
+        const initialTrades = Array(10).fill(null).map((_, index) => ({
+          id: index + 1,
+          entryPrice: '',
+          entryUSD: '',
+          exitPrice: '',
+          quantityBTC: '',
+        }));
+
+        // Utility for Alert Modals
+        const CustomAlert = (message) => {
+            const modal = document.createElement('div');
+            modal.className = 'fixed inset-0 bg-gray-600 bg-opacity-50 flex items-center justify-center z-50';
+            
+            // To ensure the modal appears above the app content, we append it to the body
+            modal.style.cssText = 'position: fixed; inset: 0; background-color: rgba(107, 114, 128, 0.5); display: flex; align-items: center; justify-content: center; z-index: 50;';
+
+            // Modal content HTML
+            modal.innerHTML = `
+                <div style="background-color: white; padding: 1.5rem; border-radius: 0.5rem; box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05); max-width: 24rem; width: 100%;">
+                    <p style="color: #1f2937; font-weight: 600; margin-bottom: 1rem;">${message}</p>
+                    <button id="closeAlert" style="width: 100%; background-color: #4f46e5; color: white; padding: 0.5rem 0.75rem; border-radius: 0.5rem; font-weight: 600; transition: background-color 0.2s;">OK</button>
+                </div>
+            `;
+            document.body.appendChild(modal);
+            document.getElementById('closeAlert').onclick = () => document.body.removeChild(modal);
+        };
+
+
+        // Main App Component
+        const App = () => {
+          const [view, setView] = useState('calculator');
+          const [localTrades, setLocalTrades] = useState(initialTrades);
+         
+          // --- Persistent States (Using Local Storage) ---
+          const [committedTrades, setCommittedTrades] = useLocalStorageState('committedTrades', []);
+          const [initialCapital, setInitialCapital] = useLocalStorageState('initialCapital', 10000); 
+          const [startingBTCPrice, setStartingBTCPrice] = useLocalStorageState('startingBTCPrice', 30000);
+          const [commodityName, setCommodityName] = useLocalStorageState('commodityName', 'BTC');
+            
+            // Chart State (Kept for persistence, but Chart View is non-functional)
+            const [priceDataInput, setPriceDataInput] = useLocalStorageState('priceDataInput', ''); 
+            
+            // Temporary states for input fields
+          const [tempCapital, setTempCapital] = useState(initialCapital);
+          const [tempStartingBTCPrice, setTempStartingBTCPrice] = useState(startingBTCPrice);
+
+          // Update Fund Config
+          const updateFundConfig = (newCapital = initialCapital, newCommodity = commodityName, newBTCPrice = startingBTCPrice) => {
+                const capital = parseFloat(newCapital) || 0;
+                const price = parseFloat(newBTCPrice) || 0;
+                
+                setInitialCapital(capital);
+                setStartingBTCPrice(price);
+                setCommodityName(newCommodity.toUpperCase());
+                setTempCapital(capital);
+                setTempStartingBTCPrice(price);
+          };
+          
+          // Calculate initial BTC quantity
+          const initialBTCQuantity = useMemo(() => {
+            if (initialCapital > 0 && startingBTCPrice > 0) {
+              return (initialCapital * 0.5) / startingBTCPrice;
+            }
+            return 0;
+          }, [initialCapital, startingBTCPrice]);
+
+          // Core Calculation Logic
+          const calculateTradeMetrics = useCallback((trade) => {
+                const pE = parseFloat(trade.entryPrice); // Entry Price
+                const aE = parseFloat(trade.entryUSD); // Entry USD Amount
+                const pX = parseFloat(trade.exitPrice); // Exit Price
+                const qB = parseFloat(trade.quantityBTC); // Quantity BTC Sold/Bought (used for Sell-First)
+
+                let quantity = 0;
+                let netProfit = 0;
+                let entryFee = 0;
+                let exitFee = 0;
+                let grossProfit = 0;
+                let exitUSD = 0;
+                let isValid = false;
+                let tradeType = 'Incomplete';
+                let entryValue = 0; // Cost Basis / Initial Spend
+
+                // --- Scenario 1: Full P/L Pair (Buy then Sell) ---
+                if (pE > 0 && aE > 0 && pX > 0 && (isNaN(qB) || qB === 0)) {
+                    quantity = aE / pE;
+                    entryValue = aE;
+                    exitUSD = quantity * pX;
+                    grossProfit = exitUSD - entryValue;
+                    entryFee = entryValue * ENTRY_FEE_RATE;
+                    exitFee = exitUSD * EXIT_FEE_RATE;
+                    netProfit = grossProfit - (entryFee + exitFee);
+                    isValid = true;
+                    tradeType = 'P/L Pair (Buy/Sell)';
+                } 
+                    
+                // --- Scenario 2: Sell from Inventory (Sell-First) ---
+                else if (pX > 0 && qB > 0 && (isNaN(pE) || pE === 0) && (isNaN(aE) || aE === 0)) {
+                    const costBasisPrice = startingBTCPrice; 
+                    quantity = qB;
+                    entryValue = quantity * costBasisPrice; // Cost basis of the sold quantity
+                    exitUSD = quantity * pX; // Revenue
+                    grossProfit = exitUSD - entryValue;
+                    entryFee = entryValue * ENTRY_FEE_RATE; // Fee on the assumed cost basis transaction
+                    exitFee = exitUSD * EXIT_FEE_RATE; // Fee on the sale transaction
+                    netProfit = grossProfit - (entryFee + exitFee);
+                    isValid = true;
+                    tradeType = 'Sell (Inventory)';
+                }
+                    
+                // --- Scenario 3: Buy Only (Open Position) ---
+                else if (pE > 0 && aE > 0 && (isNaN(pX) || pX === 0) && (isNaN(qB) || qB === 0)) {
+                    quantity = aE / pE;
+                    entryValue = aE;
+                    entryFee = aE * ENTRY_FEE_RATE;
+                    netProfit = -entryFee; // Only fee loss
+                    isValid = true;
+                    tradeType = 'Buy (Open Position)';
+                }
+                
+                return { 
+                    exitUSD: exitUSD, 
+                    grossProfit: grossProfit, 
+                    entryFee: entryFee, 
+                    exitFee: exitFee, 
+                    netProfit: netProfit, 
+                    quantity: quantity,
+                    tradeType: tradeType, 
+                    isValid: isValid 
+                };
+          }, [startingBTCPrice]);
+          
+          // Calculate trades and total profit for the local calculator view
+          const { totalNetProfit, calculatedLocalTrades } = useMemo(() => {
+                let total = 0;
+                const updatedTrades = localTrades.map(trade => {
+                    const metrics = calculateTradeMetrics(trade);
+                    if (metrics.isValid) {
+                        total += metrics.netProfit;
+                    }
+                    return { ...trade, ...metrics };
+                });
+                return { totalNetProfit: total, calculatedLocalTrades: updatedTrades };
+          }, [localTrades, calculateTradeMetrics]);
+
+
+          // Committed Trades & Fund Performance
+          const totalProfitCommitted = useMemo(() => {
+                return committedTrades.reduce((sum, trade) => {
+                    return sum + (trade.netProfit || 0);
+                }, 0);
+          }, [committedTrades]);
+          
+          const currentFundValue = useMemo(() => {
+                return initialCapital + totalProfitCommitted;
+          }, [initialCapital, totalProfitCommitted]);
+          
+          const currentHoldings = useMemo(() => {
+                const initialUSD = initialCapital * 0.5;
+                const initialBTCQuantity = initialCapital * 0.5 / startingBTCPrice;
+
+                let cashBalance = initialUSD;
+                let btcInventory = initialBTCQuantity;
+
+                committedTrades.forEach(trade => {
+                    const quantity = trade.quantityBTC; 
+
+                    if (trade.entryUSD > 0) { // If there was a USD entry (Buy or P/L Pair)
+                        cashBalance -= trade.entryUSD;
+                        cashBalance -= trade.entryFee;
+                    }
+
+                    if (trade.exitPrice > 0) { // If there was a market exit (Sell or P/L Pair)
+                        cashBalance += trade.exitUSD;
+                        cashBalance -= trade.exitFee;
+                    }
+                        
+                    // Adjust BTC Inventory:
+                    if (trade.tradeType === 'Buy (Open Position)') {
+                        btcInventory += quantity;
+                    } else if (trade.tradeType === 'Sell (Inventory)') {
+                        btcInventory -= quantity;
+                    }
+                });
+
+                return { 
+                    usdHolding: cashBalance, 
+                    btcHolding: btcInventory 
+                };
+          }, [initialCapital, startingBTCPrice, committedTrades]);
+
+
+          // --- CSV Export Handler ---
+          const handleExportCSV = () => {
+            const headers = [
+                "Commit Date", "Trade Type", "Commodity", "Entry Price ($)", "Entry USD ($)", 
+                "Exit Price ($)", "Exit USD ($)", "Quantity (BTC)", "Gross Profit ($)", 
+                "Entry Fee ($)", "Exit Fee ($)", "Net Profit ($)"
+            ];
+
+            const csvRows = committedTrades.map(trade => {
+                const getVal = (val, fixed = 2) => (parseFloat(val) || 0).toFixed(fixed);
+
+                return [
+                    `"${trade.commitDate}"`,
+                    `"${trade.tradeType}"`,
+                    `"${trade.commodity}"`,
+                    getVal(trade.entryPrice, 2),
+                    getVal(trade.entryUSD, 2),
+                    getVal(trade.exitPrice, 2),
+                    getVal(trade.exitUSD, 2),
+                    getVal(trade.quantityBTC, 8),
+                    getVal(trade.grossProfit, 2),
+                    getVal(trade.entryFee, 4),
+                    getVal(trade.exitFee, 4),
+                    getVal(trade.netProfit, 2)
+                ].join(',');
+            });
+
+            const csvContent = [
+                headers.join(','),
+                ...csvRows
+            ].join('\n');
+
+            const encodedUri = encodeURI(`data:text/csv;charset=utf-8,${csvContent}`);
+            const link = document.createElement('a');
+            link.setAttribute('href', encodedUri);
+            link.setAttribute('download', `bitcoin_trades_history_${new Date().toISOString().slice(0, 10)}.csv`);
+            document.body.appendChild(link); 
+            link.click();
+            document.body.removeChild(link);
+            
+            CustomAlert('Trade history exported successfully as CSV file!');
+        };
+        // ----------------------------------------------------
+
+        // --- JSON Import Handler (Kept in case user wants to load config) ---
+        const handleImportTrades = (event) => {
+            const fileReader = new FileReader();
+            fileReader.onload = (e) => {
+                try {
+                    const importedData = JSON.parse(e.target.result);
+                    
+                    if (Array.isArray(importedData.committedTrades)) {
+                        setCommittedTrades(importedData.committedTrades);
+                    } else if (importedData.committedTrades) {
+                        throw new Error("Invalid 'committedTrades' array in file.");
+                    }
+                    
+                    // Update config
+                    setInitialCapital(parseFloat(importedData.initialCapital) || 10000);
+                    setStartingBTCPrice(parseFloat(importedData.startingBTCPrice) || 30000);
+                    setCommodityName(importedData.commodityName || 'BTC');
+                    
+                    // Load Price Data (even if we can't chart it)
+                    setPriceDataInput(importedData.priceDataInput || '');
+
+                    CustomAlert('Trade data imported successfully!');
+                } catch (error) {
+                    CustomAlert(`Error importing file: ${error.message}`);
+                }
+            };
+            
+            if (event.target.files.length > 0) {
+                fileReader.readAsText(event.target.files[0]);
+            }
+        };
+
+          // Handle input changes for any of the 10 trade rows
+          const handleTradeChange = useCallback((id, field, value) => {
+                const cleanedValue = value.replace(/[^\d.]/g, ''); 
+                const finalValue = cleanedValue.includes('.') ? cleanedValue.replace(/(\..*)\./g, '$1') : cleanedValue;
+
+                setLocalTrades(prevTrades =>
+                    prevTrades.map(trade =>
+                        trade.id === id ? { ...trade, [field]: finalValue } : trade
+                    )
+                );
+          }, []);
+
+          // Commit a single completed trade to Local State
+          const handleCommitTrade = (tradeToCommit) => {
+            if (tradeToCommit.tradeType === 'Sell (Inventory)' && tradeToCommit.quantity > currentHoldings.btcHolding) {
+                CustomAlert(`Cannot commit: You are trying to sell ${tradeToCommit.quantity.toFixed(8)} ${commodityName}, but you only hold ${currentHoldings.btcHolding.toFixed(8)} ${commodityName}.`);
+                return;
+            }
+            
+            if (!tradeToCommit.isValid) {
+                CustomAlert(`Cannot commit: Trade metrics are incomplete or invalid based on the trade type: ${tradeToCommit.tradeType}.`);
+                return;
+            }
+          
+            const tradeData = {
+                id: Math.random().toString(36).substring(2, 9), // Simple ID
+                commodity: commodityName,
+                commitTimestamp: new Date().toISOString(),
+                commitDate: new Date().toLocaleString(),
+                // Core Inputs 
+                entryPrice: parseFloat(tradeToCommit.entryPrice) || 0,
+                entryUSD: parseFloat(tradeToCommit.entryUSD) || 0,
+                exitPrice: parseFloat(tradeToCommit.exitPrice) || 0,
+                quantityBTC: parseFloat(tradeToCommit.quantityBTC) || tradeToCommit.quantity,
+                // Calculated Metrics 
+                exitUSD: parseFloat(tradeToCommit.exitUSD.toFixed(2)),
+                grossProfit: parseFloat(tradeToCommit.grossProfit.toFixed(2)),
+                entryFee: parseFloat(tradeToCommit.entryFee.toFixed(4)),
+                exitFee: parseFloat(tradeToCommit.exitFee.toFixed(4)),
+                netProfit: parseFloat(tradeToCommit.netProfit.toFixed(2)),
+                tradeType: tradeToCommit.tradeType,
+            };
+
+            try {
+                setCommittedTrades(prev => [...prev, tradeData]);
+                
+                // Remove the committed trade from the local calculator
+                setLocalTrades(prevTrades =>
+                    prevTrades.map(trade =>
+                        trade.id === tradeToCommit.id ? { ...initialTrades.find(i => i.id === trade.id) } : trade
+                    )
+                );
+              
+                CustomAlert(`Trade committed successfully! Type: ${tradeToCommit.tradeType}.`);
+
+            } catch (error) {
+                console.error('Error committing trade: ', error);
+                CustomAlert(`Commit failed: ${error.message}`);
+            }
+          };
+          
+          // --- 6. UI Components ---
+
+            const FundConfigForm = () => (
+                <div className="flex flex-col space-y-4 md:flex-row md:space-y-0 md:space-x-4">
+                    <input
+                        type="number"
+                        placeholder="Initial Capital (USD)"
+                        value={tempCapital}
+                        onChange={(e) => setTempCapital(e.target.value)}
+                        className="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+                    />
+                    <input
+                        type="number"
+                        placeholder="Starting BTC Price ($)"
+                        value={tempStartingBTCPrice}
+                        onChange={(e) => setTempStartingBTCPrice(e.target.value)}
+                        className="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+                    />
+                    <button
+                        onClick={() => updateFundConfig(tempCapital, commodityName, tempStartingBTCPrice)}
+                        className="w-full md:w-auto p-3 bg-indigo-600 text-white font-semibold rounded-lg hover:bg-indigo-700 transition"
+                    >
+                        Set Config
+                    </button>
+                </div>
+            );
+
+            const TradeRow = ({ trade, calculatedTrade }) => (
+                <div className="grid grid-cols-12 gap-3 items-center py-3 border-b border-gray-100">
+                    <div className="col-span-1 text-sm text-gray-500 font-semibold">{trade.id}</div>
+                    
+                    <input 
+                        type="text" 
+                        placeholder="Entry Price $" 
+                        value={trade.entryPrice}
+                        onChange={(e) => handleTradeChange(trade.id, 'entryPrice', e.target.value)}
+                        className="col-span-2 p-2 border border-gray-300 rounded-md text-sm"
+                    />
+                    <input 
+                        type="text" 
+                        placeholder="Entry USD $" 
+                        value={trade.entryUSD}
+                        onChange={(e) => handleTradeChange(trade.id, 'entryUSD', e.target.value)}
+                        className="col-span-2 p-2 border border-gray-300 rounded-md text-sm"
+                    />
+                    <input 
+                        type="text" 
+                        placeholder="Exit Price $" 
+                        value={trade.exitPrice}
+                        onChange={(e) => handleTradeChange(trade.id, 'exitPrice', e.target.value)}
+                        className="col-span-2 p-2 border border-gray-300 rounded-md text-sm"
+                    />
+                    <input 
+                        type="text" 
+                        placeholder={`Qty ${commodityName}`} 
+                        value={trade.quantityBTC}
+                        onChange={(e) => handleTradeChange(trade.id, 'quantityBTC', e.target.value)}
+                        className="col-span-2 p-2 border border-gray-300 rounded-md text-sm"
+                    />
+
+                    <div 
+                        className={`col-span-2 font-bold text-sm text-center ${calculatedTrade.netProfit > 0 ? 'text-green-600' : calculatedTrade.netProfit < 0 ? 'text-red-600' : 'text-gray-500'}`}
+                    >
+                        {calculatedTrade.isValid ? formatCurrency(calculatedTrade.netProfit, true, true) : '-'}
+                    </div>
+                    <button 
+                        onClick={() => handleCommitTrade(calculatedTrade)}
+                        disabled={!calculatedTrade.isValid}
+                        className={`col-span-1 p-2 rounded-md text-white font-semibold text-xs transition ${calculatedTrade.isValid ? 'bg-indigo-500 hover:bg-indigo-600' : 'bg-gray-300 cursor-not-allowed'}`}
+                        title={calculatedTrade.isValid ? `Commit ${calculatedTrade.tradeType} trade` : 'Incomplete Trade'}
+                    >
+                        Commit
+                    </button>
+                </div>
+            );
+          
+            const TradeEntryView = () => (
+                <div className="bg-white p-6 rounded-xl shadow-2xl mb-10">
+                    <div className="flex justify-between items-center mb-6 border-b pb-2">
+                        <h2 className="text-2xl font-bold text-gray-800">Trade Calculator (10 Entries)</h2>
+                        <div className='flex space-x-3'>
+                            {/* CSV Export Button */}
+                            <button 
+                                onClick={handleExportCSV} 
+                                className="px-4 py-2 bg-green-600 text-white text-sm font-semibold rounded-lg shadow-md hover:bg-green-700 transition"
+                            >
+                                Export Trades (CSV)
+                            </button>
+                            {/* JSON Import Button */}
+                            <label className="px-4 py-2 bg-yellow-600 text-white text-sm font-semibold rounded-lg shadow-md cursor-pointer hover:bg-yellow-700 transition">
+                                Import Data (JSON)
+                                <input type="file" accept=".json" onChange={handleImportTrades} className="hidden" />
+                            </label>
+                        </div>
+                    </div>
+                    
+                    <div className='mb-6'>
+                        <h3 className="text-lg font-semibold text-gray-700 mb-2">Fund Configuration</h3>
+                        <FundConfigForm />
+                    </div>
+
+                    <div className="grid grid-cols-12 gap-3 font-semibold text-gray-600 border-b-2 pb-2 mb-2 text-center text-xs">
+                        <div className="col-span-1">#</div>
+                        <div className="col-span-2">Entry Price</div>
+                        <div className="col-span-2">Entry USD</div>
+                        <div className="col-span-2">Exit Price</div>
+                        <div className="col-span-2">Qty {commodityName}</div>
+                        <div className="col-span-2">Net P/L</div>
+                        <div className="col-span-1">Action</div>
+                    </div>
+
+                    {calculatedLocalTrades.map((trade, index) => (
+                        <TradeRow key={trade.id} trade={localTrades[index]} calculatedTrade={trade} />
+                    ))}
+
+                    <div className="mt-6 pt-4 border-t-2 text-right text-lg font-bold">
+                        Total Local P/L: <span className={totalNetProfit > 0 ? 'text-green-600' : totalNetProfit < 0 ? 'text-red-600' : 'text-gray-500'}>
+                            {formatCurrency(totalNetProfit)}
+                        </span>
+                    </div>
+                </div>
+            );
+
+            // --- Fund Performance View ---
+            const FundPerformanceView = () => (
+                <div className="bg-white p-6 rounded-xl shadow-2xl mb-10">
+                    <h2 className="text-2xl font-bold text-gray-800 mb-4 border-b pb-2">Fund Performance & Holdings</h2>
+                    <div className="grid grid-cols-2 gap-4 text-lg">
+                        <p className="font-semibold text-gray-700">Initial Capital:</p>
+                        <p className="text-right">{formatCurrency(initialCapital)}</p>
+
+                        <p className="font-semibold text-gray-700">Total Committed P/L:</p>
+                        <p className={`text-right font-bold ${totalProfitCommitted >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                            {formatCurrency(totalProfitCommitted)}
+                        </p>
+
+                        <div className="col-span-2 border-t mt-2 pt-2"></div>
+
+                        <p className="font-semibold text-gray-700">Current Fund Value:</p>
+                        <p className="text-right font-bold text-xl">{formatCurrency(currentFundValue)}</p>
+
+                        <div className="col-span-2 border-t mt-2 pt-2"></div>
+
+                        <p className="font-semibold text-gray-700">Cash Holding:</p>
+                        <p className="text-right">{formatCurrency(currentHoldings.usdHolding)}</p>
+
+                        <p className="font-semibold text-gray-700">{commodityName} Holding (at cost):</p>
+                        <p className="text-right">{currentHoldings.btcHolding.toFixed(8)} {commodityName}</p>
+                    </div>
+                </div>
+            );
+
+            // --- Trade Analytics View ---
+            const TradeAnalyticsView = () => (
+                <div className="bg-white p-6 rounded-xl shadow-2xl mb-10">
+                    <h2 className="text-2xl font-bold text-gray-800 mb-4 border-b pb-2">Committed Trade History ({committedTrades.length})</h2>
+                    <div className="overflow-x-auto">
+                        <table className="min-w-full divide-y divide-gray-200">
+                            <thead className="bg-gray-50">
+                                <tr>
+                                    {["Date", "Type", "Entry Price", "Exit Price", "Qty", "P/L (Net)"].map(header => (
+                                        <th key={header} className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{header}</th>
+                                    ))}
+                                </tr>
+                            </thead>
+                            <tbody className="bg-white divide-y divide-gray-200">
+                                {committedTrades.slice().reverse().map((trade) => (
+                                    <tr key={trade.id}>
+                                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">{new Date(trade.commitTimestamp).toLocaleDateString()}</td>
+                                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">{trade.tradeType.split(' ')[0]}</td>
+                                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{trade.entryPrice ? formatCurrency(trade.entryPrice, false, false) : '-'}</td>
+                                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{trade.exitPrice ? formatCurrency(trade.exitPrice, false, false) : '-'}</td>
+                                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{trade.quantityBTC.toFixed(5)}</td>
+                                        <td className={`px-6 py-4 whitespace-nowrap text-sm font-bold ${trade.netProfit >= 0 ? 'text-green-600' : 'text-red-600'}`}>{formatCurrency(trade.netProfit)}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                    {committedTrades.length === 0 && <p className="text-center py-4 text-gray-500 italic">No trades committed yet.</p>}
+                </div>
+            );
+            
+            // --- Chart View (Simplified to just a data input/display) ---
+            const PriceDataChartView = () => (
+                <div className="bg-white p-6 rounded-xl shadow-2xl mb-10">
+                    <h2 className="text-2xl font-bold text-gray-800 mb-4 border-b pb-2">Price Data Input (Charts Disabled)</h2>
+                    
+                    <div className="mb-4">
+                        <p className="text-sm font-semibold text-red-600 mb-2">
+                            Charting library **recharts** cannot be used in this simple HTML setup. Data is saved but not visualized.
+                        </p>
+                        <p className="text-sm font-semibold text-gray-700 mb-2">Paste Price Data (Comma-separated: Date, High, Low, Close):</p>
+                        <textarea
+                            className="w-full p-3 border border-gray-300 rounded-lg font-mono text-xs"
+                            rows="5"
+                            value={priceDataInput}
+                            onChange={(e) => setPriceDataInput(e.target.value)}
+                            placeholder={`Example (Data will be saved but not charted):
+2023-10-25, 30500.00, 30000.00, 30250.00
+2023-10-26, 31000.00, 30200.00, 30800.00`}
+                        ></textarea>
+                    </div>
+
+                    <p className="text-gray-500 italic">Data saved successfully to local storage, but graph rendering requires a build environment (CodeSandbox or local server).</p>
+                </div>
+            );
+
+
+            // --- Final Render Logic ---
+            return (
+                <div className="min-h-screen bg-gray-100 p-8">
+                    {/* Navigation Bar */}
+                    <div className="flex space-x-4 mb-8">
+                        <button
+                            onClick={() => setView('calculator')}
+                            className={`px-4 py-2 font-semibold rounded-lg transition ${view === 'calculator' ? 'bg-indigo-600 text-white shadow-lg' : 'bg-white text-gray-700 hover:bg-gray-200'}`}
+                        >
+                            Trade Calculator
+                        </button>
+                        <button
+                            onClick={() => setView('performance')}
+                            className={`px-4 py-2 font-semibold rounded-lg transition ${view === 'performance' ? 'bg-indigo-600 text-white shadow-lg' : 'bg-white text-gray-700 hover:bg-gray-200'}`}
+                        >
+                            Fund Performance
+                        </button>
+                        <button
+                            onClick={() => setView('analytics')}
+                            className={`px-4 py-2 font-semibold rounded-lg transition ${view === 'analytics' ? 'bg-indigo-600 text-white shadow-lg' : 'bg-white text-gray-700 hover:bg-gray-200'}`}
+                        >
+                            Trade Analytics
+                        </button>
+                        {/* Charts Button (Now links to simplified view) */}
+                        <button
+                            onClick={() => setView('charts')}
+                            className={`px-4 py-2 font-semibold rounded-lg transition ${view === 'charts' ? 'bg-green-600 text-white shadow-lg' : 'bg-white text-gray-700 hover:bg-gray-200'}`}
+                        >
+                            Charts ❌
+                        </button>
+                    </div>
+
+                    {/* View Switching */}
+                    {view === 'calculator' && <TradeEntryView />}
+                    {view === 'performance' && <FundPerformanceView />}
+                    {view === 'analytics' && <TradeAnalyticsView />}
+                    {view === 'charts' && <PriceDataChartView />} 
+                    
+                    <p className="text-center text-xs text-gray-400 mt-8">Data is saved automatically to your browser's Local Storage. Use Export/Import to back up data across devices.</p>
+                </div>
+            );
+        };
+
+        ReactDOM.render(<App />, document.getElementById('root'));
+    </script>
+</body>
+</html>
